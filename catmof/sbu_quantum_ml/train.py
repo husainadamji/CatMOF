@@ -94,6 +94,7 @@ def run_training(
         y_train,
         y_val,
         y_test,
+        input_irreps,
         full_sbu_features_train=None,
         full_sbu_features_val=None,
         full_sbu_features_test=None,
