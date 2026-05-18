@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import pickle
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import torch
+from e3nn.o3 import Irreps
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset
@@ -213,20 +214,101 @@ def load_or_create_splits(
     return (*bundle, class_feature_lengths, max_col_length)
 
 
+BlockNormalizer = Union[StandardScaler, float]
+
+_MIN_BLOCK_STD = 1e-10
+
+
+def _fit_block_normalizers_for_tile(
+    tile_index: int,
+    tile_arr: np.ndarray,
+    irreps: Irreps,
+    normalizers: Dict[Tuple[int, int], BlockNormalizer],
+) -> None:
+    col = 0
+    for _mul, ir in irreps:
+        l = ir.l
+        dim = 2 * l + 1
+        for _ in range(_mul):
+            block = tile_arr[:, col : col + dim]
+            if l == 0:
+                scaler = StandardScaler()
+                scaler.fit(block)
+                normalizers[(tile_index, col)] = scaler
+            else:
+                std = float(block.std())
+                normalizers[(tile_index, col)] = 1.0 if std < _MIN_BLOCK_STD else std
+            col += dim
+
+
+def fit_equivariant_normalizers(
+    sbus_train: np.ndarray,
+    atomic_features_train: List[List[np.ndarray]],
+    input_irreps: List[Any],
+) -> Dict[Tuple[int, int], BlockNormalizer]:
+    """
+    Fit normalizers respecting equivariance:
+    - L=0: StandardScaler (mean + std)
+    - L>0: single shared std across all 2L+1 components
+    """
+    if len(sbus_train) != len(atomic_features_train):
+        raise ValueError("sbus_train and atomic_features_train must have the same length")
+    normalizers: Dict[Tuple[int, int], BlockNormalizer] = {}
+    n_tiles = len(atomic_features_train[0])
+
+    for i in range(n_tiles):
+        parts: List[np.ndarray] = []
+        for j in range(len(atomic_features_train)):
+            tile = atomic_features_train[j][i]
+            if tile.size:
+                parts.append(tile)
+        if not parts:
+            continue
+        tile_arr = np.concatenate(parts, axis=0)
+        _fit_block_normalizers_for_tile(i, tile_arr, Irreps(input_irreps[i]), normalizers)
+
+    return normalizers
+
+
+def _normalize_sbu_tiles(
+    normalizers: Dict[Tuple[int, int], BlockNormalizer],
+    sbu_tiles: List[np.ndarray],
+    input_irreps: List[Any],
+) -> List[np.ndarray]:
+    normalized: List[np.ndarray] = []
+    for i, tile in enumerate(sbu_tiles):
+        if tile.size == 0:
+            normalized.append(np.array([]))
+            continue
+
+        data = tile.copy()
+        irreps = Irreps(input_irreps[i])
+        col = 0
+        for _mul, ir in irreps:
+            l = ir.l
+            dim = 2 * l + 1
+            for _ in range(_mul):
+                block = data[:, col : col + dim]
+                norm = normalizers[(i, col)]
+                if l == 0:
+                    assert isinstance(norm, StandardScaler)
+                    data[:, col : col + dim] = norm.transform(block)
+                else:
+                    assert isinstance(norm, float)
+                    data[:, col : col + dim] = block / norm
+                col += dim
+        normalized.append(data)
+    return normalized
+
+
 def normalize_atomic_features(
-    normalizers: Dict[int, StandardScaler],
+    normalizers: Dict[Tuple[int, int], BlockNormalizer],
     atomic_features: List[List[np.ndarray]],
+    input_irreps: List[Any],
 ) -> List[List[np.ndarray]]:
-    out: List[List[np.ndarray]] = []
-    for sbu_tile_list in atomic_features:
-        normalized: List[np.ndarray] = []
-        for i in range(len(sbu_tile_list)):
-            if sbu_tile_list[i].size == 0:
-                normalized.append(np.array([]))
-                continue
-            normalized.append(normalizers[i].transform(sbu_tile_list[i]))
-        out.append(normalized)
-    return out
+    return [
+        _normalize_sbu_tiles(normalizers, sbu_tiles, input_irreps) for sbu_tiles in atomic_features
+    ]
 
 
 def normalize_features_labels(
@@ -237,6 +319,7 @@ def normalize_features_labels(
     target_train: np.ndarray,
     target_val: np.ndarray,
     target_test: np.ndarray,
+    input_irreps: List[Any],
     full_sbu_features_train: Optional[np.ndarray] = None,
     full_sbu_features_val: Optional[np.ndarray] = None,
     full_sbu_features_test: Optional[np.ndarray] = None,
@@ -252,23 +335,12 @@ def normalize_features_labels(
     np.ndarray,
     StandardScaler,
 ]:
-    """Fit per-tile StandardScaler on train atoms; scale targets with a single scaler."""
-    normalizers: Dict[int, StandardScaler] = {}
-    n_tiles = len(atomic_features_train[0])
-    for i in range(n_tiles):
-        parts: List[np.ndarray] = []
-        for j, _sbu in enumerate(sbus_train):
-            tile = atomic_features_train[j][i]
-            if tile.size:
-                parts.append(tile)
-        scaler = StandardScaler()
-        if parts:
-            scaler.fit(np.concatenate(parts, axis=0))
-        normalizers[i] = scaler
+    """Fit equivariant block normalizers on train atoms; scale targets with a single scaler."""
+    normalizers = fit_equivariant_normalizers(sbus_train, atomic_features_train, input_irreps)
 
-    norm_train = normalize_atomic_features(normalizers, atomic_features_train)
-    norm_val = normalize_atomic_features(normalizers, atomic_features_val)
-    norm_test = normalize_atomic_features(normalizers, atomic_features_test)
+    norm_train = normalize_atomic_features(normalizers, atomic_features_train, input_irreps)
+    norm_val = normalize_atomic_features(normalizers, atomic_features_val, input_irreps)
+    norm_test = normalize_atomic_features(normalizers, atomic_features_test, input_irreps)
 
     if full_sbu_features_train is not None:
         assert full_sbu_features_val is not None and full_sbu_features_test is not None
