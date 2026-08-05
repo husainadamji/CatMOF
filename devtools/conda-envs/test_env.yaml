@@ -1,0 +1,21 @@
+# Lightweight environment used by CI (.github/workflows/CI.yaml) to run the
+# pure-logic pytest suite. Python is supplied by the CI matrix (do not pin it
+# here). molSimplify/openbabel are intentionally omitted: tests that need them
+# skip cleanly (pytest.importorskip), keeping CI fast and cross-platform.
+name: test
+channels:
+  - conda-forge
+
+dependencies:
+  - pip
+
+  # Core libraries the runnable tests import.
+  - numpy
+  - pandas
+  - scipy
+  - scikit-learn
+  - pyyaml
+
+  # Test runner + coverage (workflow runs: pytest --cov=catmof --cov-report=xml).
+  - pytest
+  - pytest-cov
