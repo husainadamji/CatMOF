@@ -26,6 +26,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history/tags so versioningit can derive the version
 
       - name: Additional info about the build
         shell: bash
@@ -59,6 +61,7 @@ jobs:
           pytest -v --cov=catmof --cov-report=xml --color=yes catmof/tests/
 
       - name: CodeCov
+        continue-on-error: true  # coverage upload is informational; never fail CI on it
         uses: codecov/codecov-action@v1
         with:
           file: ./coverage.xml
